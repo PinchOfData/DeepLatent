@@ -157,7 +157,9 @@ class DeepLatent:
                 measurement model has precision ~ 1 + n L''(theta), n times a per-term
                 information, so the network only has to learn the per-term part (with
                 corrected PoE, raw is the log precision increment; otherwise a
-                log-variance, which then shrinks like 1 / n).
+                log-variance, which then shrinks like 1 / n). Its raw outputs start at
+                the network's initial values plus log(mean n), i.e. an increment of
+                about 1 for a document of average length, as the default starts.
             decoder_args: dictionary with the parameters for the decoder.
                 Embedding (Gaussian) modalities also accept noise: "learned"
                 (default; per-feature noise variance sigma^2_j estimated by maximum
@@ -467,6 +469,20 @@ class DeepLatent:
                     )
                     encoders[key].length_column = input_dim - 1  # log n
                     encoders[key].raw_slice = slice(C * K, 2 * C * K)
+                    # Start where the default parameterization starts: increment ~1
+                    # for a document of average length (raw bias + log mean n), not
+                    # ~n, which before the loadings carry information makes the
+                    # expert falsely certain and is crushed (exp(-raw) then recovers
+                    # slowly).
+                    lengths = np.asarray(view_data["matrix"].sum(axis=1)).ravel()
+                    lengths = lengths[lengths > 0]
+                    if lengths.size:
+                        last = encoders[key].encoder[f"enc_{len(dims) - 2}"]
+                        if last.bias is not None:
+                            with torch.no_grad():
+                                last.bias[encoders[key].raw_slice] += float(
+                                    np.log(lengths.mean())
+                                )
 
         if self.fusion == "moe_average":
             moe_type, gating, poe = "average", False, False

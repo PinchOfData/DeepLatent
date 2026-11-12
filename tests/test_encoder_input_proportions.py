@@ -159,3 +159,26 @@ def test_per_term_needs_proportions_and_family():
             _model_pt(corpus, tmp, input="counts")
         with pytest.raises(ValueError, match="mean_field"):
             _model_pt(corpus, tmp, "full_rank")
+
+
+def test_per_term_starts_near_one_for_average_length():
+    """precision='per_term' starts the raw bias at the network's init plus log(mean n), so the
+    increment n exp(-raw) starts ~1 for an average-length document (not ~n)."""
+    corpus, counts = _corpus()
+    n = counts.sum(1)
+    with tempfile.TemporaryDirectory() as tmp:
+        torch.manual_seed(0)
+        m = IdealPointNN(
+            train_data=corpus, n_ideal_points=1, ae_type="vae", vi_type="mean_field",
+            fusion="corrected_poe",
+            encoder_args={"speech_terms": {"hidden_dims": [16], "input": "proportions",
+                                           "precision": "per_term"},
+                          "vote_c1": {"hidden_dims": [16]}},
+            decoder_args={"speech_terms": {"hidden_dims": [], "bias": True},
+                          "vote_c1": {"hidden_dims": [], "bias": True}},
+            num_steps=0, num_workers=0, ckpt_folder=tmp, seed=0, device="cpu",
+        )
+        enc = m.encoder.encoders["speech_terms"]
+        bias = enc.encoder["enc_1"].bias.detach()
+        # the default init bias is U(-1/sqrt(16), 1/sqrt(16)): within 0.25 of log mean n
+        assert abs(float(bias[enc.raw_slice].mean()) - np.log(n[n > 0].mean())) < 0.25 + 1e-6
