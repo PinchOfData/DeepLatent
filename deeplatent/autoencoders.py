@@ -1032,7 +1032,9 @@ class MultiModalEncoder(nn.Module):
                 f"{self.mixture_components} components each to "
                 f"{expanded_components} components "
                 f"({self.mixture_components}^{self.num_modalities}). This cost grows "
-                "exponentially and can exhaust memory or make training very slow.",
+                "exponentially and can exhaust memory or make training very slow. "
+                "With units that lack modalities (Corpus option 'available'), each "
+                "unit expands only the modalities it has: C^k for at most k per unit.",
                 RuntimeWarning,
                 stacklevel=2,
             )
@@ -1404,13 +1406,20 @@ class MultiModalEncoder(nn.Module):
         are diagonal because the prior itself may have learned correlations.
 
         With ``unit_mask`` ([B, M] boolean), unit ``i`` fuses only the modalities
-        with ``unit_mask[i, m]``: an absent modality's expert is replaced by the prior,
-        whose ``C_m`` components are then identical and cancel one divided-out prior.
+        with ``unit_mask[i, m]``, and the expansion runs over those alone: unit ``i``'s
+        present modalities fill its first ``k_i`` slots, ``k = max_i k_i`` slots in
+        all, and an unused slot holds the prior as a one-component expert (its other
+        components get weight exactly 0). An absent modality's expert is the prior,
+        whose components would all be identical, so this is the same mixture as the
+        expansion over all ``M`` modalities with the duplicate components merged, at
+        ``prod`` over ``k`` slots of ``C`` components instead of ``prod_m C_m``
+        (e.g. one vote modality per congress plus text: ``C^2``, not ``C^M``).
 
         Returns:
             ``("mog_full", means, scale_trils, weights)`` with shapes
             ``[B,T,D]``, ``[B,T,D,D]``, and ``[B,T]`` where
-            ``T = prod_m C_m``.
+            ``T = prod_m C_m`` (with ``unit_mask``: ``C^k``, ``C = max_m C_m``;
+            components of zero weight pad units with fewer modalities).
         """
         if self.poe != "corrected":
             raise ValueError("product_of_experts_mog requires corrected PoE fusion.")
@@ -1439,6 +1448,7 @@ class MultiModalEncoder(nn.Module):
         modality_increments = []
         modality_etas = []
         modality_consts = []
+        modality_log_pis = []
         component_counts = []
 
         for m, (means_m, raw_m, pi_m) in enumerate(mixtures):
@@ -1466,26 +1476,31 @@ class MultiModalEncoder(nn.Module):
                 - 0.5 * (means_m * eta_m).sum(-1)
                 - 0.5 * dim * math.log(2.0 * math.pi)
             )
-            if unit_mask is not None:
-                # Units without modality m take the prior as its expert: no precision
-                # increment, the prior's natural mean and log-normalizer.
-                has = unit_mask[:, m]
-                Delta_m = torch.where(
-                    has[:, None, None, None], Delta_m, torch.zeros_like(Delta_m)
-                )
-                eta_m = torch.where(
-                    has[:, None, None], eta_m, eta_0.unsqueeze(1).expand_as(eta_m)
-                )
-                const_m = torch.where(
-                    has[:, None], const_m, prior_const.unsqueeze(1).expand_as(const_m)
-                )
-
             modality_increments.append(Delta_m)
             modality_etas.append(eta_m)
             modality_consts.append(const_m)
+            modality_log_pis.append(torch.log(pi_m.clamp_min(torch.finfo(dtype).tiny)))
             component_counts.append(means_m.size(1))
 
-        num_modalities = len(mixtures)
+        if unit_mask is not None:
+            (
+                modality_increments,
+                modality_etas,
+                modality_consts,
+                modality_log_pis,
+                component_counts,
+            ) = self._mog_unit_slots(
+                unit_mask,
+                modality_increments,
+                modality_etas,
+                modality_consts,
+                modality_log_pis,
+                component_counts,
+                eta_0,
+                prior_const,
+            )
+
+        num_modalities = len(modality_increments)
         index_axes = [torch.arange(c, device=device) for c in component_counts]
         combinations = torch.cartesian_prod(*index_axes).reshape(-1, num_modalities)
         num_combined = combinations.size(0)
@@ -1498,14 +1513,12 @@ class MultiModalEncoder(nn.Module):
         selected_const = torch.zeros(batch_size, num_combined, device=device, dtype=dtype)
         log_component_weight = torch.zeros_like(selected_const)
 
-        for m, (_, _, pi_m) in enumerate(mixtures):
+        for m in range(num_modalities):
             idx = combinations[:, m]
             Lambda_t = Lambda_t + modality_increments[m][:, idx]
             eta_t = eta_t + modality_etas[m][:, idx]
             selected_const = selected_const + modality_consts[m][:, idx]
-            log_component_weight = log_component_weight + torch.log(
-                pi_m[:, idx].clamp_min(torch.finfo(dtype).tiny)
-            )
+            log_component_weight = log_component_weight + modality_log_pis[m][:, idx]
 
         chol_Lambda_t = torch.linalg.cholesky(Lambda_t)
         means_t = torch.cholesky_solve(
@@ -1533,6 +1546,70 @@ class MultiModalEncoder(nn.Module):
         weights_t = F.softmax(log_component_weight + log_overlap, dim=1)
 
         return "mog_full", means_t, scale_trils_t, weights_t
+
+    @staticmethod
+    def _mog_unit_slots(
+        unit_mask, increments, etas, consts, log_pis, counts, eta_0, prior_const
+    ):
+        """Per-unit slots for ``product_of_experts_mog`` with a ``unit_mask``.
+
+        Slot ``j`` of unit ``i`` holds unit ``i``'s ``j``-th present modality, for
+        ``k = max_i k_i`` slots (at least one). A unit's unused slots hold the prior as
+        a one-component expert: no precision increment, the prior's natural mean and
+        log-normalizer, log weight 0 for its first component and -inf for the others.
+        Modalities with fewer than ``C = max_m C_m`` components are padded the same way
+        (prior values, weight 0). Takes and returns per-modality lists of
+        ``Delta [B,C,D,D]``, ``eta [B,C,D]``, ``const [B,C]``, ``log pi [B,C]``, and the
+        component counts (now ``[C] * k``).
+        """
+        mask = unit_mask.bool()
+        B = mask.size(0)
+        C = max(counts)
+        neg_inf = float("-inf")
+
+        def stack(tensors, prior_value):
+            out = []
+            for t in tensors:
+                if t.size(1) < C:
+                    fill = prior_value(t, C - t.size(1))
+                    t = torch.cat([t, fill], dim=1)
+                out.append(t)
+            return torch.stack(out, dim=1)  # [B, M, C, ...]
+
+        Delta = stack(increments, lambda t, n: t.new_zeros(B, n, *t.shape[2:]))
+        eta = stack(etas, lambda t, n: eta_0.unsqueeze(1).expand(-1, n, -1))
+        const = stack(consts, lambda t, n: prior_const.unsqueeze(1).expand(-1, n))
+        log_pi = stack(log_pis, lambda t, n: t.new_full((B, n), neg_inf))
+
+        k = max(int(mask.sum(dim=1).max()), 1)
+        # present modalities first, in their original order
+        order = torch.argsort((~mask).to(torch.int8), dim=1, stable=True)[:, :k]
+        valid = torch.gather(mask, 1, order)  # [B, k]
+        rows = torch.arange(B, device=mask.device).unsqueeze(1)
+        Delta_s, eta_s = Delta[rows, order], eta[rows, order]  # [B,k,C,D,D], [B,k,C,D]
+        const_s, log_pi_s = const[rows, order], log_pi[rows, order]  # [B,k,C]
+
+        prior_log_pi = log_pi_s.new_full((C,), neg_inf)
+        prior_log_pi[0] = 0.0
+        Delta_s = torch.where(
+            valid[..., None, None, None], Delta_s, torch.zeros_like(Delta_s)
+        )
+        eta_s = torch.where(
+            valid[..., None, None], eta_s, eta_0[:, None, None, :].expand_as(eta_s)
+        )
+        const_s = torch.where(
+            valid[..., None], const_s, prior_const[:, None, None].expand_as(const_s)
+        )
+        log_pi_s = torch.where(
+            valid[..., None], log_pi_s, prior_log_pi.expand_as(log_pi_s)
+        )
+        return (
+            list(Delta_s.unbind(1)),
+            list(eta_s.unbind(1)),
+            list(const_s.unbind(1)),
+            list(log_pi_s.unbind(1)),
+            [C] * k,
+        )
 
     def encode(
         self,
