@@ -417,6 +417,13 @@ class EncoderMLP(nn.Module):
                 for i in range(len(encoder_dims) - 1)
             }
         )
+        # Per-term precision (set by the model for bag-of-words experts with
+        # encoder_args precision="per_term"): the output's raw precision entries
+        # (raw_slice) are shifted by -log n, read from input column length_column, so
+        # the expert's precision increment exp(-raw) is n times what the network
+        # computes. None: the output is the network's.
+        self.length_column: Optional[int] = None
+        self.raw_slice: Optional[slice] = None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
@@ -439,6 +446,11 @@ class EncoderMLP(nn.Module):
                 hid = self.dropout(hid)
                 if self.encoder_non_linear_activation is not None:
                     hid = self.encoder_nonlin(hid)
+        if self.length_column is not None:
+            log_n = x[:, self.length_column : self.length_column + 1]
+            offset = torch.zeros_like(hid)
+            offset[:, self.raw_slice] = log_n
+            hid = hid - offset
         return hid
 
 

@@ -142,6 +142,22 @@ class DeepLatent:
             latent_factor_prior: prior on the document-topic distribution. Either 'dirichlet', 'logistic_normal', or 'gaussian'.
             alpha: concentration parameter of the Dirichlet prior (only used when latent_factor_prior='dirichlet' and update_prior=False).
             encoder_args: dictionary with the parameters for the encoder.
+                Bag-of-words encoders also accept input: "counts" (default; the raw
+                term counts c) or "proportions" (the term proportions c / n and log n,
+                n the document length). The posterior of a multinomial measurement
+                model depends on the counts through the proportions (its mean) and n
+                (its precision grows like n), and a ReLU encoder fed raw counts is
+                about linear in n at fixed proportions (its output ~ n g(c / n) for
+                long documents), so it can neither keep its mean fixed nor scale its
+                precision with the length; fed (c / n, log n), the same information,
+                both are easy. Rows with n = 0 get zeros. With input="proportions",
+                precision="per_term" (default "default") makes the expert's precision
+                increment n exp(-raw) instead of exp(-raw) (vi_type mean_field or
+                mixture_of_gaussians): the speeches-only posterior of a multinomial
+                measurement model has precision ~ 1 + n L''(theta), n times a per-term
+                information, so the network only has to learn the per-term part (with
+                corrected PoE, raw is the log precision increment; otherwise a
+                log-variance, which then shrinks like 1 / n).
             decoder_args: dictionary with the parameters for the decoder.
                 Embedding (Gaussian) modalities also accept noise: "learned"
                 (default; per-feature noise variance sigma^2_j estimated by maximum
@@ -320,10 +336,23 @@ class DeepLatent:
             )
 
         encoders = OrderedDict()
+        self.encoder_input_modes = {}
         for key, config in encoder_args.items():
             mod, view = parse_modality_view(key)
             view_data = train_data.processed_modalities[mod][view]
             view_type = view_data["type"]
+            input_mode = config.get("input", "counts")
+            if input_mode not in ("counts", "proportions"):
+                raise ValueError(
+                    f"encoder_args['{key}']['input'] = {input_mode!r}: 'counts' or "
+                    "'proportions'"
+                )
+            if input_mode == "proportions" and view_type != "bow":
+                raise ValueError(
+                    f"input='proportions' is for bag-of-words views, not '{key}' "
+                    f"({view_type})"
+                )
+            self.encoder_input_modes[key] = input_mode
 
             if view_type == "image":
                 if self.labels_in_encoder:
@@ -368,6 +397,8 @@ class DeepLatent:
 
             elif view_type in {"bow", "embedding", "vote"}:
                 input_dim = view_data["matrix"].shape[1]
+                if input_mode == "proportions":
+                    input_dim += 1  # log n
             elif view_type == "discrete_choice":
                 sample_key = next(k for k in view_data if k != "type")
                 input_dim = sum(
@@ -408,6 +439,34 @@ class DeepLatent:
                     encoder_bias=config.get("bias", True),
                     dropout=config.get("dropout", 0.0),
                 )
+                precision_mode = config.get("precision", "default")
+                if precision_mode not in ("default", "per_term"):
+                    raise ValueError(
+                        f"encoder_args['{key}']['precision'] = {precision_mode!r}: "
+                        "'default' or 'per_term'"
+                    )
+                if precision_mode == "per_term":
+                    if input_mode != "proportions":
+                        raise ValueError(
+                            f"precision='per_term' for '{key}' needs input='proportions' "
+                            "(the encoder reads log n from its input)"
+                        )
+                    if ae_type != "vae" or self.vi_type not in (
+                        "mean_field",
+                        "mixture_of_gaussians",
+                    ):
+                        raise ValueError(
+                            "precision='per_term' is for ae_type='vae' with vi_type "
+                            "'mean_field' or 'mixture_of_gaussians'"
+                        )
+                    K = self.n_latent
+                    C = (
+                        self.mixture_components
+                        if self.vi_type == "mixture_of_gaussians"
+                        else 1
+                    )
+                    encoders[key].length_column = input_dim - 1  # log n
+                    encoders[key].raw_slice = slice(C * K, 2 * C * K)
 
         if self.fusion == "moe_average":
             moe_type, gating, poe = "average", False, False
@@ -921,6 +980,11 @@ class DeepLatent:
                 continue
             elif view_type in {"bow", "embedding"}:
                 x = view_data.to(self.device)
+                if getattr(self, "encoder_input_modes", {}).get(key) == "proportions":
+                    n = x.sum(dim=1, keepdim=True)
+                    x = torch.cat(
+                        [x / n.clamp_min(1.0), torch.log(n.clamp_min(1.0))], dim=1
+                    )
             elif view_type == "vote":
                 x = view_data["matrix"].to(self.device)
             elif view_type == "discrete_choice":
