@@ -557,7 +557,7 @@ class DeepLatent:
                 unknown = set(config) - {
                     "type", "background", "interactions", "l1", "init_topics", "jeffreys",
                     "jeffreys_blocks", "jeffreys_strength", "jeffreys_floor", "jeffreys_start",
-                    "jeffreys_every",
+                    "jeffreys_every", "deviation_prior", "eb_info_decay",
                 }
                 if unknown:
                     raise ValueError(
@@ -583,6 +583,31 @@ class DeepLatent:
                             )
                         A[self.content_colnames.index(c), j] = 1.0
                 counts = np.asarray(view_data["matrix"].sum(axis=0)).ravel()
+                jeffreys_blocks = tuple(
+                    config.get("jeffreys_blocks", ("topics", "covariates", "interactions"))
+                )
+                covariate_info = None
+                if (config.get("deviation_prior", "jeffreys") != "jeffreys" and len(encoder_args) > 1
+                        and self.fusion in ("poe", "corrected_poe")):
+                    raise NotImplementedError(
+                        f"decoder_args['{key}']: deviation_prior {config['deviation_prior']!r} with several "
+                        "fused encoders: steps that skip this decoder (modality dropout) would still add its "
+                        "penalty, so the estimated variances would be miscalibrated."
+                    )
+                if config.get("deviation_prior", "jeffreys") != "jeffreys" and self.ae_type != "vae":
+                    raise ValueError(
+                        f"decoder_args['{key}']: deviation_prior {config['deviation_prior']!r} is an "
+                        "empirical-Bayes prior of the likelihood model; use ae_type='vae'."
+                    )
+                if (config.get("jeffreys", False) and config.get("deviation_prior") == "eb_gaussian"
+                        and "covariates" in jeffreys_blocks and self.content_covariate_size):
+                    # Information of the covariate deviations: sum_d x_dj^2 c_dw (p x V), by chunks.
+                    X = np.asarray(train_data.M_content_covariates, dtype=np.float64)
+                    Cm = view_data["matrix"]
+                    covariate_info = np.zeros((X.shape[1], Cm.shape[1]))
+                    for start in range(0, X.shape[0], 100000):
+                        rows = slice(start, start + 100000)
+                        covariate_info += np.asarray((Cm[rows].T @ (X[rows] ** 2))).T
                 self.decoders[key] = SAGEDecoder(
                     n_topics=n_factors,
                     content_covariate_size=self.content_covariate_size,
@@ -593,13 +618,14 @@ class DeepLatent:
                     l1=config.get("l1", 0.0),
                     init_topics=config.get("init_topics"),
                     jeffreys=config.get("jeffreys", False),
-                    jeffreys_blocks=tuple(
-                        config.get("jeffreys_blocks", ("topics", "covariates", "interactions"))
-                    ),
+                    jeffreys_blocks=jeffreys_blocks,
                     jeffreys_strength=config.get("jeffreys_strength", 1.0),
                     jeffreys_floor=config.get("jeffreys_floor", 1e-7),
                     jeffreys_start=config.get("jeffreys_start"),
                     jeffreys_every=config.get("jeffreys_every"),
+                    deviation_prior=config.get("deviation_prior", "jeffreys"),
+                    covariate_info=covariate_info,
+                    eb_info_decay=config.get("eb_info_decay", 1e-3),
                 ).to(self.device)
                 self.decoders[key].interaction_names = list(inter)
             else:
@@ -855,7 +881,7 @@ class DeepLatent:
                 if isinstance(d, SAGEDecoder) and d.jeffreys_due(step + 1):
                     shares = d.refresh_jeffreys()
                     print(
-                        f"Jeffreys refresh at step {step + 1} ({key}): share of |deviation| < 1e-3: "
+                        f"Jeffreys refresh at step {step + 1} ({key}): {d.refresh_label}: "
                         + ", ".join(f"{b} {v:.3f}" for b, v in shares.items()),
                         flush=True,
                     )
@@ -1350,6 +1376,23 @@ class DeepLatent:
                         else modality_data["matrix"].to(self.device)
                     )
                     recon = decoder(k_theta_input)
+
+                    if (not validation and isinstance(decoder, SAGEDecoder) and decoder.eb
+                            and decoder.n_interactions and k_content is not None
+                            and self.steps + 1 >= decoder.jeffreys_start - round(1 / decoder.eb_info_decay)):
+                        # Empirical-Bayes prior: the information of the interaction deviations, from
+                        # the posterior mean shares (theta averaged over the MoG components); only
+                        # from about one averaging window before the first refresh (an untrained
+                        # encoder's shares would otherwise weigh in the average).
+                        K_ = decoder.n_topics
+                        th = k_theta_input[:, :K_].detach()
+                        if k_weights is not None:
+                            wts = k_weights.detach() / k_weights.detach().sum(1, keepdim=True)
+                            th = (wts.unsqueeze(-1) * th.reshape(wts.shape[0], wts.shape[1], K_)).sum(1)
+                            xc = k_content.detach().reshape(wts.shape[0], wts.shape[1], -1)[:, 0]
+                        else:
+                            xc = k_content.detach()
+                        decoder.accumulate_info(th, xc, target.detach().float(), self.n_train_docs / n_batch)
 
                     if view_type == "bow":
                         if k_weights is not None:
@@ -3704,13 +3747,13 @@ class DeepLatent:
         for key, state_dict in ckpt["decoders"].items():
             decoder = self.decoders[key] if key in self.decoders else None
             if isinstance(decoder, SAGEDecoder):
-                saved = sorted(k for k in state_dict if k.startswith("prec_"))
-                built = sorted(f"prec_{SAGEDecoder.JEFFREYS_BLOCKS[b]}" for b in decoder.jeffreys_blocks)
+                saved = sorted(k for k in state_dict if k.startswith(("prec_", "eb_")))
+                built = sorted(k for k in decoder.state_dict() if k.startswith(("prec_", "eb_")))
                 if saved != built:
                     raise ValueError(
                         f"Decoder '{key}': the checkpoint has Jeffreys precisions {saved or 'none'}, "
                         f"the model expects {built or 'none'}; rebuild the model with the same "
-                        "decoder_args (jeffreys and jeffreys_blocks) as the fit."
+                        "decoder_args (jeffreys, jeffreys_blocks and deviation_prior) as the fit."
                     )
 
         for key, value in ckpt.items():

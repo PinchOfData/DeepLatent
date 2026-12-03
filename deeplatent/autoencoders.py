@@ -604,6 +604,41 @@ class SAGEDecoder(nn.Module):
         jeffreys_every: training steps between refreshes after the first (required with
             jeffreys). Each refresh is one EM step for the variances; deviations near the
             |z| = 2 threshold need many of them (SCHOLAR: about 200, one per epoch).
+        deviation_prior: the prior that jeffreys=True puts on the deviations of jeffreys_blocks:
+            "jeffreys" (above) or "eb_gaussian" (2026-11-20): a Gaussian prior whose variance
+            is shared within a group and estimated from the data (empirical Bayes, type-II
+            maximum likelihood by EM), eta ~ N(0, sigma2_g), with one group per covariate (a
+            row of kappa_cov: e.g. one congress's party words) and one per interaction (all
+            K x V coefficients of kappa_int[j]: one congress's topic x party words). The
+            penalty is sum_g 1/2 sum_{i in g} eta_i^2 / sigma2_g (the same per-coefficient
+            precisions as above, prec_i = 1/sigma2_g, so the training loss and the schedule
+            are unchanged: prec = 1 until jeffreys_start, a refresh every jeffreys_every
+            steps). The EM step for a group: with eta_i the posterior mode under sigma2_g and,
+            under a quadratic approximation of the corpus log-likelihood with curvature h_i,
+            the posterior variance v_i = 1 / (h_i + 1/sigma2_g),
+                sigma2_g <- mean_{i in g} (eta_i^2 + v_i);
+            a refresh is one such step. Where the information is low EM needs hundreds of steps
+            (its rate is about mean 1 / (1 + h s)), so refresh often (jeffreys_every of about 10:
+            2,000 steps over 20,000 training steps); jumping to the type-II value at each refresh
+            instead oscillates, the training iterates lagging behind their modes after a large
+            change (eb_gaussian_type2 computes that value, as a diagnostic). Without v_i the update would use already shrunk
+            estimates and drift to 0. Each
+            deviation is shrunk by about h_i sigma2_g / (h_i sigma2_g + 1): little where the
+            data are informative, much where they are not, and none is set to 0 (unlike the
+            Normal-Jeffreys prior, which keeps a deviation only if its |z| >= 2). The
+            information h_i is the Fisher information of the deviation under the model, at
+            corpus scale: for kappa_cov[j, w] (shared by all topics, so nothing is lost to the
+            unknown token topics, to first order), sum_d x_dj^2 c_dw (covariate_info, from the
+            data); for kappa_int[j, k, w], sum_d z_dj^2 c_dw r_dkw^2 (1 - beta_dkw)^2, r the
+            responsibility of topic k for word w in document d (accumulate_info: a moving
+            average over the training batches, from the training draws of the shares; the
+            O(beta^2) terms of the other words are dropped). Not
+            available for the "topics" block (its deviations rest on all the corpus) and
+            only with jeffreys_strength 1 (other strengths are not empirical Bayes).
+        covariate_info: p x V array sum_d x_dj^2 c_dw over the training documents (required
+            with deviation_prior "eb_gaussian" and the "covariates" block; GTM computes it).
+        eb_info_decay: weight of each training batch in the moving averages of
+            accumulate_info (1e-3: a memory of about 1,000 batches).
     """
 
     JEFFREYS_BLOCKS = {"topics": "kappa_topic", "covariates": "kappa_cov", "interactions": "kappa_int"}
@@ -624,6 +659,9 @@ class SAGEDecoder(nn.Module):
         jeffreys_floor: float = 1e-7,
         jeffreys_start: Optional[int] = None,
         jeffreys_every: Optional[int] = None,
+        deviation_prior: str = "jeffreys",
+        covariate_info: Optional[np.ndarray] = None,
+        eb_info_decay: float = 1e-3,
     ):
         super().__init__()
         self.n_topics = n_topics
@@ -645,6 +683,23 @@ class SAGEDecoder(nn.Module):
         self.jeffreys_floor = float(jeffreys_floor)
         self.jeffreys_start = None if jeffreys_start is None else int(jeffreys_start)
         self.jeffreys_every = None if jeffreys_every is None else int(jeffreys_every)
+        if deviation_prior not in {"jeffreys", "eb_gaussian"}:
+            raise ValueError(f"deviation_prior must be 'jeffreys' or 'eb_gaussian'; got {deviation_prior!r}.")
+        if deviation_prior != "jeffreys" and not jeffreys:
+            raise ValueError(f"deviation_prior {deviation_prior!r} needs jeffreys=True (the per-coefficient "
+                             "prior machinery: blocks, warm-up and refresh schedule).")
+        if not 0.0 < float(eb_info_decay) <= 1.0:
+            raise ValueError(f"eb_info_decay must be in (0, 1]; got {eb_info_decay}.")
+        self.deviation_prior = deviation_prior if jeffreys else "jeffreys"
+        self.eb = self.jeffreys and deviation_prior == "eb_gaussian"
+        if self.eb:
+            if "topics" in self.jeffreys_blocks:
+                raise ValueError("deviation_prior 'eb_gaussian' covers the 'covariates' and 'interactions' "
+                                 "blocks only; remove 'topics' from jeffreys_blocks.")
+            if self.jeffreys_strength != 1.0:
+                raise ValueError("deviation_prior 'eb_gaussian' needs jeffreys_strength 1 (the estimated "
+                                 "variance sets the size of the penalty).")
+        self.eb_info_decay = float(eb_info_decay)
 
         if background_counts is None:
             m = torch.zeros(vocab_size)
@@ -683,6 +738,163 @@ class SAGEDecoder(nn.Module):
         for block in self.jeffreys_blocks:
             name = self.JEFFREYS_BLOCKS[block]
             self.register_buffer(f"prec_{name}", torch.ones_like(getattr(self, name)))
+
+        # Empirical-Bayes Gaussian prior: one variance per group (per covariate, per interaction),
+        # the information of the covariate deviations (data) and a moving average of the
+        # information of the interaction deviations (accumulate_info).
+        if self.eb:
+            if "covariates" in self.jeffreys_blocks:
+                info = None if covariate_info is None else np.asarray(covariate_info, dtype=np.float64)
+                if info is None or info.shape != (content_covariate_size, vocab_size) or (info < 0).any():
+                    raise ValueError("deviation_prior 'eb_gaussian' on the 'covariates' block needs "
+                                     "covariate_info, a nonnegative p x V array.")
+                self.register_buffer("eb_info_cov", torch.as_tensor(info, dtype=torch.float32))
+                self.register_buffer("eb_sigma2_cov", torch.ones(content_covariate_size))
+            if "interactions" in self.jeffreys_blocks:
+                J = A.shape[1]
+                self.register_buffer("eb_info_int", torch.zeros(J, n_topics, vocab_size))  # moving average
+                self.register_buffer("eb_weight_int", torch.zeros(()))  # its bias correction
+                self.register_buffer("eb_sigma2_int", torch.ones(J))
+
+    @staticmethod
+    def eb_gaussian_em_step(eta: torch.Tensor, info: torch.Tensor, sigma2: torch.Tensor) -> torch.Tensor:
+        """One EM step for the variance of a group of coefficients with prior eta ~ N(0, sigma2):
+        eta the posterior modes under sigma2, info their likelihood curvatures h (same shape),
+        sigma2 the current variance (scalar). Returns mean(eta^2 + 1 / (h + 1/sigma2))."""
+        v = 1.0 / (info.double() + 1.0 / sigma2.double())
+        return (eta.double().pow(2) + v).mean().to(eta.dtype)
+
+    @staticmethod
+    def eb_gaussian_type2(eta: torch.Tensor, info: torch.Tensor, sigma2: torch.Tensor, eps: float = 0.1,
+                          max_change: float = 10.0) -> Tuple[torch.Tensor, bool]:
+        """Diagnostic (not used in training: see _refresh_eb): the group's type-II
+        maximum-likelihood variance under the quadratic approximation, given
+        the current estimates eta taken as the posterior modes under sigma2: the unpenalized
+        estimates are eta_ml = eta (h sigma2 + 1) / (h sigma2) ~ N(0, s + 1/h), and s maximizes
+        -1/2 sum [log(s + 1/h) + eta_ml^2 / (s + 1/h)] (the fixed point of the EM step
+        mean(m^2 + 1/(h + 1/s)); one EM step per refresh can need hundreds of refreshes where the
+        information is low). Only the coefficients with h sigma2 >= eps enter: un-shrinking divides
+        by h sigma2 / (h sigma2 + 1), so for the others any lag of the training iterate behind its
+        mode, or noise, would be multiplied without bound (selecting on h alone does not bias s
+        under the model, the coefficients of a group being exchangeable given h). s is searched
+        (golden section on log s) within a factor max_change of sigma2; returns (s, hit the bound)."""
+        h, e, s_old = info.double(), eta.double(), float(sigma2)
+        sel = h * s_old >= eps
+        if int(sel.sum()) < 10:  # too little information to estimate: keep the variance
+            return sigma2.clone(), False
+        h, e = h[sel], e[sel]
+        eta_ml2 = (e * (h * s_old + 1.0) / (h * s_old)).pow(2)
+        inv_h = 1.0 / h
+
+        def nll(log_s):
+            t = math.exp(log_s) + inv_h
+            return float(0.5 * (torch.log(t) + eta_ml2 / t).sum())
+
+        lo, hi = math.log(s_old / max_change), math.log(s_old * max_change)
+        g = (math.sqrt(5.0) - 1.0) / 2.0
+        x1, x2 = hi - g * (hi - lo), lo + g * (hi - lo)
+        f1, f2 = nll(x1), nll(x2)
+        for _ in range(80):  # interval shrinks by 0.618 per step: far below 1e-6 relative in log s
+            if f1 < f2:
+                hi, x2, f2 = x2, x1, f1
+                x1 = hi - g * (hi - lo)
+                f1 = nll(x1)
+            else:
+                lo, x1, f1 = x1, x2, f2
+                x2 = lo + g * (hi - lo)
+                f2 = nll(x2)
+        log_s = (lo + hi) / 2.0
+        bound = log_s - math.log(s_old / max_change) < 1e-3 or math.log(s_old * max_change) - log_s < 1e-3
+        return torch.tensor(max(math.exp(log_s), 1e-10), dtype=eta.dtype, device=eta.device), bound
+
+    @torch.no_grad()
+    def accumulate_info(self, theta: torch.Tensor, x: torch.Tensor, counts: torch.Tensor, scale: float) -> None:
+        """Moving average, over training batches, of the corpus-level Fisher information of the
+        interaction deviations (deviation_prior 'eb_gaussian'). For document d with counts c_d,
+        topic shares theta_d and covariates x_d, the score of kappa_int[j, k, w] is
+        z_dj sum_w' c_dw' r_dkw' (1[w' = w] - beta_dkw), with r_dkw = theta_dk beta_dkw / p_dw the
+        responsibility of topic k for word w (the token's topic is summed out in the likelihood),
+        so its information is z_dj^2 n_d sum_w' p_dw' r_dkw'^2 (1[w' = w] - beta_dkw)^2; the w' = w
+        term, estimated without bias by z_dj^2 c_dw r_dkw^2 (1 - beta_dkw)^2 (E c_dw = n_d p_dw),
+        is kept and the others, O(beta_dkw^2), are dropped (measured: below 1% of the information).
+        Computed on each document's nonzero counts only, with beta at the document's own covariates
+        (interactions included). theta is the training step's draw from q (MoG: the components'
+        draws weighted by their probabilities), so the result is E_q[c r^2 ...], the curvature of the
+        ELBO; the marginal information is smaller by Var_q of the score (Louis), which matters only
+        for short documents (there it overstates h a little and biases sigma2 down).
+        theta (B x K), x (B x p), counts (B x V), scale = N_train / B."""
+        if not (self.eb and "interactions" in self.jeffreys_blocks and self.n_interactions):
+            return
+        a = self.eb_info_decay
+        self.eb_info_int.mul_(1.0 - a)
+        self.eb_weight_int.mul_(1.0 - a).add_(a)
+        K, J = self.n_topics, self.n_interactions
+        z = x @ self.interactions  # B x J
+        if self.content_covariate_size:
+            c = x @ self.kappa_cov
+        else:
+            c = theta.new_zeros(theta.shape[0], self.vocab_size)
+        Cexp = torch.exp(c - c.max(dim=1, keepdim=True).values)  # B x V
+        # topic logits of every distinct z in the batch, kappa_int read once (as in forward)
+        uz, inverse = torch.unique(z, dim=0, return_inverse=True)
+        A = (self.background.unsqueeze(0) + self.kappa_topic).unsqueeze(0) + (
+            uz @ self.kappa_int.reshape(J, -1)).reshape(uz.shape[0], K, -1)
+        Aexp = torch.exp(A - A.max(dim=2, keepdim=True).values)  # U x K x V
+        del A
+        order = torch.argsort(inverse)
+        S = torch.empty(theta.shape[0], K, dtype=Cexp.dtype, device=Cexp.device)
+        start = 0
+        for g, n in enumerate(torch.bincount(inverse, minlength=uz.shape[0]).tolist()):
+            rows = order[start:start + n]
+            S[rows] = Cexp[rows] @ Aexp[g].T  # the topics' normalizers (up to the shifts)
+            start += n
+        d_idx, w_idx = torch.nonzero(counts, as_tuple=True)
+        if d_idx.numel() == 0:
+            return
+        beta = Cexp[d_idx, w_idx].unsqueeze(1) * Aexp[inverse[d_idx], :, w_idx] / S[d_idx]  # nnz x K
+        q = theta[d_idx] * beta
+        r = q / q.sum(dim=1, keepdim=True).clamp_min(1e-30)
+        contrib = counts[d_idx, w_idx].unsqueeze(1) * r.pow(2) * (1.0 - beta).pow(2)  # nnz x K
+        z2 = z.pow(2)[d_idx]  # nnz x J
+        for j in torch.nonzero(z2.sum(0)).ravel().tolist():
+            self.eb_info_int[j].index_add_(1, w_idx, (a * scale) * (z2[:, j:j + 1] * contrib).T)
+
+    @torch.no_grad()
+    def _refresh_eb(self) -> dict:
+        """deviation_prior 'eb_gaussian': one EM step for every group's variance
+        (eb_gaussian_em_step, the current estimates taken as the posterior modes), then prec =
+        1/sigma2 on the group's coefficients. Returns, per block, the median of sigma over the groups
+        and the largest relative change of sigma2 since the previous refresh (to follow convergence).
+        One step per refresh, refreshes frequent (e.g. jeffreys_every = 10): each step changes sigma2
+        little, so the training iterates keep up with their modes (jumping to the type-II value at
+        each refresh, eb_gaussian_type2, oscillated: the iterates lag behind a large change and the
+        next jump reads the lag as signal)."""
+        out = {}
+        if "covariates" in self.jeffreys_blocks:
+            old = self.eb_sigma2_cov.clone()
+            for j in range(self.content_covariate_size):
+                self.eb_sigma2_cov[j] = self.eb_gaussian_em_step(
+                    self.kappa_cov[j], self.eb_info_cov[j], old[j]).clamp_min(1e-10)
+            self.prec_kappa_cov.copy_((1.0 / self.eb_sigma2_cov).unsqueeze(1).expand_as(self.kappa_cov))
+            out["covariates"] = float(self.eb_sigma2_cov.sqrt().median())
+            out["covariates change"] = float(((self.eb_sigma2_cov - old).abs() / old).max())
+        if "interactions" in self.jeffreys_blocks and self.n_interactions:
+            if float(self.eb_weight_int) <= 0:
+                raise RuntimeError("eb_gaussian: no training batch was accumulated before the refresh.")
+            info = self.eb_info_int / self.eb_weight_int  # J x K x V, corpus-level information
+            old = self.eb_sigma2_int.clone()
+            for j in range(self.n_interactions):
+                self.eb_sigma2_int[j] = self.eb_gaussian_em_step(self.kappa_int[j], info[j], old[j]).clamp_min(1e-10)
+            self.prec_kappa_int.copy_((1.0 / self.eb_sigma2_int).view(-1, 1, 1).expand_as(self.kappa_int))
+            out["interactions"] = float(self.eb_sigma2_int.sqrt().median())
+            out["interactions change"] = float(((self.eb_sigma2_int - old).abs() / old).max())
+        return out
+
+    @property
+    def refresh_label(self) -> str:
+        """What refresh_jeffreys returns, for the training log."""
+        return ("prior sd sigma_g (median over groups) and largest relative change of sigma2" if self.eb
+                else "share of |deviation| < 1e-3")
 
     @property
     def n_interactions(self) -> int:
@@ -765,7 +977,10 @@ class SAGEDecoder(nn.Module):
     @torch.no_grad()
     def refresh_jeffreys(self) -> dict:
         """EM step for the variances: prec = E[1/tau] = 1 / max(eta^2, floor). Returns, per block,
-        the share of coefficients with |eta| < 1e-3 (to follow the reweighting)."""
+        the share of coefficients with |eta| < 1e-3 (to follow the reweighting). With
+        deviation_prior 'eb_gaussian', the empirical-Bayes step instead (_refresh_eb)."""
+        if self.eb:
+            return self._refresh_eb()
         shares = {}
         for block in self.jeffreys_blocks:
             name = self.JEFFREYS_BLOCKS[block]
